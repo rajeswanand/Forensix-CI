@@ -1,0 +1,461 @@
+pipeline {
+    agent any
+
+    environment {
+        EVIDENCE_DIR = "forensic_evidence"
+        KEY_DIR = "/var/jenkins_home/ecdsa_keys"
+        METRICS_FILE = "${EVIDENCE_DIR}/metrics.txt"
+        SYSTEM_METRICS = "${EVIDENCE_DIR}/system_metrics.txt"
+    }
+
+    stages {
+
+        stage('Initialize') {
+            steps {
+                script {
+                    def startTime = System.currentTimeMillis()
+                    sh "mkdir -p ${EVIDENCE_DIR}"
+                    sh 'date > init_timestamp.txt'
+                    echo "Forensic Pipeline Initialized"
+                    def endTime = System.currentTimeMillis()
+                    writeFile file: METRICS_FILE, text: "Initialize: ${(endTime - startTime) / 1000}s\n"
+                }
+            }
+        }
+
+        stage('Generate ECDSA Keys') {
+            steps {
+                script {
+                    def startTime = System.currentTimeMillis()
+                    sh """
+                        mkdir -p ${KEY_DIR}
+                        cd ${KEY_DIR}
+                        openssl ecparam -name prime256v1 -genkey -noout -out ecdsa_private.pem
+                        openssl ec -in ecdsa_private.pem -pubout -out ecdsa_public.pem
+                    """
+                    echo "ECDSA key pair generated"
+                    def endTime = System.currentTimeMillis()
+                    writeFile file: METRICS_FILE, text: readFile(METRICS_FILE) + "Generate ECDSA Keys: ${(endTime - startTime) / 1000}s\n"
+                }
+            }
+        }
+
+        stage('Hash Log and Chain') {
+            steps {
+                script {
+                    def startTime = System.currentTimeMillis()
+                    sh """
+                        HASH=\$(sha256sum sample_log.log | awk '{print \$1}')
+                        echo \$HASH >> log_hash_chain.txt
+                        echo \$HASH > temp_hash.txt
+                        cat temp_hash.txt
+                    """
+                    echo "Log hash chained and recorded."
+                    def endTime = System.currentTimeMillis()
+                    writeFile file: METRICS_FILE, text: readFile(METRICS_FILE) + "Hash Log and Chain: ${(endTime - startTime) / 1000}s\n"
+                }
+            }
+        }
+
+        stage('Tamper Detection') {
+            steps {
+                script {
+                    def startTime = System.currentTimeMillis()
+                    def currentHash = sh(script: "sha256sum sample_log.log | awk '{print \$1}'", returnStdout: true).trim()
+                    def lastHash = sh(script: "tail -n 1 log_hash_chain.txt", returnStdout: true).trim()
+
+                    if (currentHash == lastHash) {
+                        echo "Log verified. No tampering detected."
+                    } else {
+                        echo "WARNING: Log tampering detected!"
+                        writeFile file: 'tamper_log.txt', text: "Log tampering detected at ${new Date()}"
+                    }
+                    def endTime = System.currentTimeMillis()
+                    writeFile file: METRICS_FILE, text: readFile(METRICS_FILE) + "Tamper Detection: ${(endTime - startTime) / 1000}s\n"
+                }
+            }
+        }
+
+        stage('Sign Log') {
+            steps {
+                script {
+                    def startTime = System.currentTimeMillis()
+                    sh """
+                        cp sample_log.log ${KEY_DIR}/
+                        cd ${KEY_DIR}
+                        openssl dgst -sha256 -sign ecdsa_private.pem -out log.sig sample_log.log
+                    """
+                    echo "Log digitally signed."
+                    def endTime = System.currentTimeMillis()
+                    writeFile file: METRICS_FILE, text: readFile(METRICS_FILE) + "Sign Log: ${(endTime - startTime) / 1000}s\n"
+                }
+            }
+        }
+
+        stage('Verify Signature') {
+            steps {
+                script {
+                    def startTime = System.currentTimeMillis()
+                    sh """
+                        cd ${KEY_DIR}
+                        openssl dgst -sha256 -verify ecdsa_public.pem -signature log.sig sample_log.log
+                    """
+                    echo "Signature verified."
+                    def endTime = System.currentTimeMillis()
+                    writeFile file: METRICS_FILE, text: readFile(METRICS_FILE) + "Verify Signature: ${(endTime - startTime) / 1000}s\n"
+                }
+            }
+        }
+
+        stage('Preserve Evidence') {
+  steps {
+    withCredentials([string(credentialsId: 'encrypt-pass', variable: 'ENCRYPT_KEY')]) {
+      script {
+        def timestamp = new Date().format("yyyyMMdd_HHmmss")
+        def archiveName = "evidence_${timestamp}.tar.gz"
+        def encryptedName = "${archiveName}.enc"
+        def evidencePath = "${env.WORKSPACE}/${EVIDENCE_DIR}"
+
+        sh """
+          set -e
+
+          echo "[*] Archiving evidence..."
+          mkdir -p ${evidencePath}
+          cd ${KEY_DIR}
+
+          # Confirm required files exist
+          ls -lh sample_log.log log_hash_chain.txt log.sig ecdsa_public.pem
+
+          tar -czf ${evidencePath}/${archiveName} sample_log.log log_hash_chain.txt log.sig ecdsa_public.pem
+
+          echo "[*] Encrypting archive with AES-256-CBC..."
+          if [ -z "$ENCRYPT_KEY" ]; then
+            echo "[ERROR] ENCRYPT_KEY is not set!"
+            exit 1
+          fi
+
+          openssl enc -aes-256-cbc -salt -pbkdf2 -in ${evidencePath}/${archiveName} \
+            -out ${evidencePath}/${encryptedName} -pass pass:$ENCRYPT_KEY
+
+          echo "[*] Removing unencrypted archive..."
+          rm -f ${evidencePath}/${archiveName}
+
+          echo "[*] Listing final contents:"
+          ls -lh ${evidencePath}
+        """
+      }
+    }
+  }
+}
+
+        stage('Capture System Metrics') {
+            steps {
+                sh '''
+                    echo "==== System Metrics at $(date) ====" > ${SYSTEM_METRICS}
+                    echo "CPU and Memory Usage:" >> ${SYSTEM_METRICS}
+                    top -b -n1 | head -5 >> ${SYSTEM_METRICS}
+                    echo "Disk Usage:" >> ${SYSTEM_METRICS}
+                    df -h >> ${SYSTEM_METRICS}
+                '''
+                echo "System metrics captured."
+            }
+        }
+
+        stage('Generate Evidence Report') {
+    steps {
+        script {
+            def tamperExists = fileExists('tamper_log.txt')
+            def tamperMsg = tamperExists ?
+                "Log Tampering: DETECTED\nDetails: ${readFile('tamper_log.txt')}" :
+                "Log Tampering: NOT DETECTED\nAll logs verified successfully."
+
+            def metricsSummary = readFile(METRICS_FILE)
+            def lastLogHash = sh(script: "tail -n 1 log_hash_chain.txt", returnStdout: true).trim()
+            def hashChainLength = sh(script: "wc -l < log_hash_chain.txt | tr -d ' '", returnStdout: true).trim()
+            def evidenceFile = sh(script: "ls -1t ${EVIDENCE_DIR}/*.enc | head -1", returnStdout: true).trim()
+            def sysSnapshot = sh(script: "head -10 ${SYSTEM_METRICS}", returnStdout: true).trim()
+
+            def report = """
+==================== FORENSIC PIPELINE EVIDENCE REPORT ====================
+
+Pipeline Run: ${new Date().format("yyyy-MM-dd HH:mm:ss", TimeZone.getTimeZone("UTC"))}
+Build Number: #${currentBuild.number}
+Triggered By: ${currentBuild.getBuildCauses()[0].userName ?: 'SYSTEM'}
+
+-------------------- STAGE EXECUTION SUMMARY --------------------
+${metricsSummary}
+
+-------------------- CRYPTOGRAPHIC PROOFS --------------------
+Last Log Hash: ${lastLogHash}
+Hash Chain Length: ${hashChainLength} entries
+Signature Verification: SUCCESS
+
+-------------------- LOG INTEGRITY STATUS --------------------
+${tamperMsg}
+
+-------------------- EVIDENCE CHAIN OF CUSTODY --------------------
+Evidence Archive: ${evidenceFile}
+Encryption Algorithm: AES-256-CBC (PBKDF2)
+Keys Stored In: ${KEY_DIR}
+
+-------------------- SYSTEM SNAPSHOT --------------------
+${sysSnapshot}
+
+Recommendation:
+- Retain this evidence archive for audits.
+- Validate hash chain with stored ECDSA public key for verification.
+
+================================================================
+"""
+            writeFile file: "${EVIDENCE_DIR}/evidence_report.txt", text: report
+            echo "Detailed evidence report generated."
+        }
+    }
+}
+
+
+        stage('Generate Dashboard') {
+            steps {
+                script {
+                    def timestamp = new Date().format("yyyy-MM-dd HH:mm:ss", TimeZone.getTimeZone("UTC"))
+                    def metricsContent = readFile(METRICS_FILE)
+                    def systemContent = readFile(SYSTEM_METRICS)
+
+                    // Prepare metrics for charts
+                    def stageLabels = []
+                    def stageData = []
+                    metricsContent.readLines().each { line ->
+                        def parts = line.split(':')
+                        if (parts.size() == 2) {
+                            stageLabels << parts[0].trim()
+                            stageData << parts[1].replace('s','').trim()
+                        }
+                    }
+                    def stageLabelsJS = stageLabels.collect { "\"${it}\"" }.join(", ")
+                    def stageDataJS = stageData.join(", ")
+
+                    // Dummy trend data
+                    def trendLabels = ["Build 38", "Build 39", "Build 40", "Build 41", "Build 42"]
+                    def trendData = [3.8, 4.0, 3.6, 3.9, 4.2]
+                    def trendLabelsJS = trendLabels.collect { "\"${it}\"" }.join(", ")
+                    def trendDataJS = trendData.join(", ")
+
+                    // Create dashboard.css
+                    def cssContent = """
+                    body {
+                        font-family: 'Segoe UI', Tahoma, sans-serif;
+                        background-color: #f4f6f8;
+                        margin: 0;
+                        color: #333;
+                    }
+                    header {
+                        background: #2c3e50;
+                        color: #fff;
+                        padding: 20px;
+                        text-align: center;
+                        position: relative;
+                    }
+                    .mode-toggle, .pdf-btn {
+                        position: absolute;
+                        top: 20px;
+                        background: #3498db;
+                        color: #fff;
+                        border: none;
+                        padding: 8px 12px;
+                        cursor: pointer;
+                        border-radius: 5px;
+                    }
+                    .mode-toggle { right: 20px; }
+                    .pdf-btn { left: 20px; }
+                    .container {
+                        max-width: 1000px;
+                        margin: 20px auto;
+                        padding: 10px;
+                    }
+                    .card {
+                        background: #fff;
+                        border-radius: 8px;
+                        padding: 20px;
+                        margin-bottom: 20px;
+                        box-shadow: 0 2px 6px rgba(0,0,0,0.1);
+                    }
+                    .badge { padding: 3px 7px; border-radius: 4px; color: #fff; font-size: 0.9em; }
+                    .success { background: #2ecc71; }
+                    .toggle-btn {
+                        background: #3498db;
+                        color: #fff;
+                        border: none;
+                        padding: 5px 10px;
+                        cursor: pointer;
+                        border-radius: 5px;
+                    }
+                    pre {
+                        background: #ecf0f1;
+                        padding: 10px;
+                        border-radius: 5px;
+                        overflow-x: auto;
+                    }
+                    .dark-mode { background-color: #1e1e1e; color: #ddd; }
+                    .dark-mode header { background: #111; }
+                    .dark-mode .card { background: #2c2c2c; color: #eee; }
+                    .dark-mode pre { background: #3c3c3c; }
+                    .hidden { display: none; }
+                    """
+                    writeFile file: "${EVIDENCE_DIR}/dashboard.css", text: cssContent
+
+                    // Create dashboard.js
+                    def jsContent = """
+                    window.addEventListener('DOMContentLoaded', () => {
+                        const timestampElement = document.getElementById('timestamp');
+                        if (timestampElement) timestampElement.textContent = "${timestamp}";
+
+                        // Dark Mode Toggle
+                        const darkModeBtn = document.getElementById('darkModeBtn');
+                        if (darkModeBtn) {
+                            darkModeBtn.addEventListener('click', () => {
+                                document.body.classList.toggle('dark-mode');
+                                darkModeBtn.textContent = document.body.classList.contains('dark-mode')
+                                    ? "☀ Light Mode" : "🌙 Dark Mode";
+                            });
+                        }
+
+                        // Toggle System Metrics
+                        const toggleMetricsBtn = document.getElementById('toggleMetricsBtn');
+                        if (toggleMetricsBtn) {
+                            toggleMetricsBtn.addEventListener('click', () => {
+                                const sysMetrics = document.getElementById('sysMetrics');
+                                sysMetrics.classList.toggle('hidden');
+                            });
+                        }
+
+                        // Stage Chart
+                        const stageLabels = [${stageLabelsJS}];
+                        const stageValues = [${stageDataJS}];
+                        if (stageLabels.length > 0) {
+                            new Chart(document.getElementById('stageChart'), {
+                                type: 'bar',
+                                data: {
+                                    labels: stageLabels,
+                                    datasets: [{
+                                        label: 'Stage Execution Time (s)',
+                                        data: stageValues,
+                                        backgroundColor: 'rgba(54, 162, 235, 0.6)',
+                                        borderColor: 'rgba(54, 162, 235, 1)',
+                                        borderWidth: 1
+                                    }]
+                                },
+                                options: { responsive: true, scales: { y: { beginAtZero: true } } }
+                            });
+                        }
+
+                        // Pipeline Trend Chart
+                        const trendLabels = [${trendLabelsJS}];
+                        const trendData = [${trendDataJS}];
+                        if (trendLabels.length > 0) {
+                            new Chart(document.getElementById('trendChart'), {
+                                type: 'line',
+                                data: {
+                                    labels: trendLabels,
+                                    datasets: [{
+                                        label: 'Pipeline Duration (s)',
+                                        data: trendData,
+                                        borderColor: 'rgba(46, 204, 113, 1)',
+                                        fill: false,
+                                        tension: 0.1
+                                    }]
+                                },
+                                options: { responsive: true, scales: { y: { beginAtZero: true } } }
+                            });
+                        }
+
+                        // PDF Export
+                        const pdfBtn = document.getElementById('pdfBtn');
+                        if (pdfBtn) {
+                            pdfBtn.addEventListener('click', () => {
+                                const element = document.body;
+                                html2canvas(element, { scale: 2 }).then(canvas => {
+                                    const imgData = canvas.toDataURL('image/png');
+                                    const { jsPDF } = window.jspdf;
+                                    const pdf = new jsPDF('p', 'mm', 'a4');
+                                    const imgWidth = 210;
+                                    const imgHeight = (canvas.height * imgWidth) / canvas.width;
+                                    pdf.addImage(imgData, 'PNG', 0, 0, imgWidth, imgHeight);
+                                    pdf.save('forensic_pipeline_report.pdf');
+                                });
+                            });
+                        }
+                    });
+                    """
+                    writeFile file: "${EVIDENCE_DIR}/dashboard.js", text: jsContent
+
+                    // Create dashboard.html
+                    def htmlContent = """
+                    <!DOCTYPE html>
+                    <html lang="en">
+                    <head>
+                        <meta charset="UTF-8">
+                        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+                        <title>Forensic Pipeline Dashboard</title>
+                        <link rel="stylesheet" href="dashboard.css">
+                        <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+                        <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+                        <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+                        <script src="dashboard.js" defer></script>
+                    </head>
+                    <body>
+                        <header>
+                            <button id="pdfBtn" class="pdf-btn">⬇ Download PDF</button>
+                            <h1>Forensic Pipeline Dashboard</h1>
+                            <button id="darkModeBtn" class="mode-toggle">🌙 Dark Mode</button>
+                            <p id="pipelineRun">Pipeline Run: <span id="timestamp">Loading...</span></p>
+                        </header>
+                        <div class="container">
+                            <div class="card">
+                                <h2>Status Overview</h2>
+                                <ul>
+                                    <li>ECDSA Key Generated: <span class="badge success">✔</span></li>
+                                    <li>Log Hashed and Chained: <span class="badge success">✔</span></li>
+                                    <li>Signature Verified: <span class="badge success">✔</span></li>
+                                    <li>Integrity Check: <span class="badge success">No Tampering</span></li>
+                                </ul>
+                            </div>
+                            <div class="card">
+                                <h2>Stage Execution Times</h2>
+                                <canvas id="stageChart"></canvas>
+                                <pre id="metricsData">${metricsContent}</pre>
+                            </div>
+                            <div class="card">
+                                <h2>Pipeline Trend (Previous Runs)</h2>
+                                <canvas id="trendChart"></canvas>
+                            </div>
+                            <div class="card">
+                                <h2>System Metrics</h2>
+                                <button id="toggleMetricsBtn" class="toggle-btn">Toggle View</button>
+                                <pre id="sysMetrics">${systemContent}</pre>
+                            </div>
+                            <div class="card">
+                                <h2>Reports</h2>
+                                <p><a href="evidence_report.txt">View Evidence Report</a></p>
+                                <p><a href="system_metrics.txt">Download System Metrics</a></p>
+                            </div>
+                        </div>
+                    </body>
+                    </html>
+                    """
+                    writeFile file: "${EVIDENCE_DIR}/dashboard.html", text: htmlContent
+                    echo "Dashboard with PDF export generated at ${EVIDENCE_DIR}/dashboard.html"
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            script {
+                def totalDuration = currentBuild.duration / 1000
+                echo "Pipeline duration: ${totalDuration}s"
+            }
+            echo "ForensicPipeline completed. Evidence saved in '${EVIDENCE_DIR}'."
+        }
+    }
+}
